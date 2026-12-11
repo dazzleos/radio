@@ -20,6 +20,7 @@ const Station = directory.Station;
 const Player = player.Player;
 
 const print = sys.print;
+const linux = std.os.linux;
 
 pub const min_size = [2]u32{ 320, 360 };
 pub const open_size = [2]u32{ 560, 680 };
@@ -44,6 +45,10 @@ const Radio = struct {
     /// The system's country (from its language's), if it has one.
     country: ?[2]u8,
     list: List,
+    /// Whether the network is connected, as the network manager says (on
+    /// Linux, taken to be).
+    online: sys.network.Connected = .{},
+    connected: bool = true,
     /// The station playing (or last played), a copy of its listing.
     current: ?Current = null,
     changed: bool = false,
@@ -114,6 +119,17 @@ const Radio = struct {
         r.changed = true;
     }
 
+    /// The network is connected again (`connected`) or not: what failed
+    /// for want of it is tried again.
+    fn setConnected(r: *Radio, connected: bool) void {
+        if (connected == r.connected) return;
+        r.connected = connected;
+        r.changed = true;
+        if (!connected) return;
+        if (r.dir.failure.len > 0) r.ask(r.list);
+        if (r.current != null and r.player.info().status == .failed) r.playAgain();
+    }
+
     fn isCurrent(r: *const Radio, s: Station) bool {
         const c = r.current orelse return false;
         return std.mem.eql(u8, c.station.url, s.url);
@@ -139,6 +155,7 @@ const Root = struct {
         const r = self.radio;
         var rows: std.ArrayList(kete.Widget) = .empty;
         const a = cx.arena;
+        if (!r.connected) rows.append(a, offline(cx)) catch {};
         rows.append(a, cx.make(kete.Padding{ .padding = .{ .left = 16, .right = 16, .top = 16, .bottom = 8 }, .child = cx.make(kete.Row{
             .spacing = 8,
             .cross_axis_alignment = .center,
@@ -185,6 +202,26 @@ const Root = struct {
         rows.append(a, cx.make(kete.Expanded{ .child = stationList(cx, r) })) catch {};
         if (r.current != null) rows.append(a, nowPlaying(cx, r)) catch {};
         return cx.make(kete.Column{ .cross_axis_alignment = .stretch, .children = rows.items });
+    }
+
+    /// Says the network is not connected, so stations cannot be found or
+    /// played.
+    fn offline(cx: *kete.BuildContext) kete.Widget {
+        const t = cx.theme();
+        return cx.make(kete.Padding{ .padding = .{ .left = 16, .right = 16, .top = 16 }, .child = cx.make(kete.RoundedBox{
+            .color = t.surface_container_highest,
+            .child = cx.make(kete.Padding{ .padding = .symmetric(16, 10), .child = cx.make(kete.Row{
+                .spacing = 12,
+                .cross_axis_alignment = .center,
+                .children = &.{
+                    cx.make(kete.Icon{ .icon = .wifi_off, .size = 24, .color = t.@"error" }),
+                    cx.make(kete.Expanded{ .child = cx.make(kete.Text{
+                        .text = "Not connected to a network: stations cannot be found or played",
+                        .style = .{ .size = 15, .color = t.on_surface },
+                    }) }),
+                },
+            }) }),
+        }) });
     }
 
     fn stationList(cx: *kete.BuildContext, r: *Radio) kete.Widget {
@@ -357,8 +394,19 @@ fn run(init: std.process.Init) !void {
     // What comes from the threads wakes the loop.
     host.wakeOn(radio.dir.fd(), true);
     host.wakeOn(radio.player.fd(), true);
-    while (try host.step(std.time.ns_per_s)) {
+    // And the network manager saying whether the network is connected (if
+    // it goes, it is connected to again within a step).
+    defer radio.online.deinit();
+    var online_fd: ?linux.fd_t = null;
+    while (true) {
+        if (radio.online.poll()) |c| radio.setConnected(c);
+        if (radio.online.fd != online_fd) {
+            if (online_fd) |fd| host.wakeOn(fd, false);
+            if (radio.online.fd) |fd| host.wakeOn(fd, true);
+            online_fd = radio.online.fd;
+        }
         if (update(&radio)) host.redraw();
+        if (!try host.step(std.time.ns_per_s)) break;
     }
 }
 
