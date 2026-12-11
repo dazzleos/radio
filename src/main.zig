@@ -52,6 +52,8 @@ const Radio = struct {
     /// The station playing (or last played), a copy of its listing.
     current: ?Current = null,
     changed: bool = false,
+    /// The media keys (on Dazzle): the shell told when it plays, or stops.
+    keys: ?*sys.shell.MediaKeys = null,
 
     const Current = struct {
         arena: std.heap.ArenaAllocator,
@@ -99,6 +101,7 @@ const Radio = struct {
         };
         r.current = .{ .arena = arena, .station = copy };
         r.player.play(copy.url, copy.kbps);
+        if (r.keys) |k| k.playing(true);
         if (copy.uuid.len > 0) r.dir.countPlay(copy.uuid);
         r.changed = true;
     }
@@ -110,13 +113,44 @@ const Radio = struct {
 
     fn stop(r: *Radio) void {
         r.player.stop();
+        if (r.keys) |k| k.playing(false);
         r.changed = true;
     }
 
     fn playAgain(r: *Radio) void {
         const c = r.current orelse return;
         r.player.play(c.station.url, c.station.kbps);
+        if (r.keys) |k| k.playing(true);
         r.changed = true;
+    }
+
+    fn isPlaying(r: *const Radio) bool {
+        return r.player.info().status != .stopped and r.player.info().status != .failed;
+    }
+
+    /// A media key: play or stop (a live station has no pause), or the
+    /// next or previous station in the list.
+    fn mediaKey(r: *Radio, key: sys.shell.MediaKey) void {
+        switch (key) {
+            .play_pause => if (r.isPlaying()) r.stop() else r.playAgain(),
+            .play => if (!r.isPlaying()) r.playAgain(),
+            .pause, .stop => if (r.isPlaying()) r.stop(),
+            .next => r.step(1),
+            .previous => r.step(-1),
+            .fast_forward, .rewind => {},
+        }
+    }
+
+    /// The station `by` after the one playing in the list (the first, if
+    /// it is not in it), played.
+    fn step(r: *Radio, by: isize) void {
+        const stations = r.dir.stations;
+        if (stations.len == 0) return;
+        const n: isize = @intCast(stations.len);
+        const at: isize = for (stations, 0..) |s, i| {
+            if (r.isCurrent(s)) break @intCast(i);
+        } else -by;
+        r.play(stations[@intCast(@mod(at + by, n))]);
     }
 
     /// The network is connected again (`connected`) or not: what failed
@@ -394,11 +428,19 @@ fn run(init: std.process.Init) !void {
     // What comes from the threads wakes the loop.
     host.wakeOn(radio.dir.fd(), true);
     host.wakeOn(radio.player.fd(), true);
+    // The media keys, whichever window is in front.
+    var keys: ?sys.shell.MediaKeys = sys.shell.MediaKeys.listen("dazzle-radio") catch null;
+    defer if (keys) |*k| k.deinit();
+    if (keys) |*k| {
+        radio.keys = k;
+        host.wakeOn(k.fd, true);
+    }
     // And the network manager saying whether the network is connected (if
     // it goes, it is connected to again within a step).
     defer radio.online.deinit();
     var online_fd: ?linux.fd_t = null;
     while (true) {
+        if (keys) |*k| while (k.next()) |key| radio.mediaKey(key);
         if (radio.online.poll()) |c| radio.setConnected(c);
         if (radio.online.fd != online_fd) {
             if (online_fd) |fd| host.wakeOn(fd, false);
