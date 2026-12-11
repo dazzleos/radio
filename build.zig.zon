@@ -8,8 +8,8 @@
         // Radio is built with. To build with a Dazzle checkout beside it
         // instead: `zig build --fork=../dazzle`.
         .dazzle = .{
-            .url = "git+https://github.com/dazzleos/dazzle#bdae7ee3e4f425cb522f908e1e84a10fbdd987be",
-            .hash = "dazzle-0.0.0-ze61ICbHPAGzlKpHu87eLmyi4KyniBxW9KtrLo2kGq5z",
+            .url = "git+https://github.com/dazzleos/dazzle#60fc832aa3c67a61bafad2f3d113ddc0425a2f50",
+            .hash = "dazzle-0.0.0-ze61ILI2PgGWW18qJq_8edY6RGWhnWmPAxTPzgmCyzgA",
         },
     },
     .paths = .{
