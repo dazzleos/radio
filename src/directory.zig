@@ -8,6 +8,7 @@ const std = @import("std");
 const linux = std.os.linux;
 const sys = @import("sys");
 const net = @import("net.zig");
+const Wake = @import("wake.zig").Wake;
 
 /// Any of its servers (the name has them all).
 const api = "https://all.api.radio-browser.info";
@@ -36,8 +37,8 @@ pub const Query = union(enum) {
 /// A list asked for, and what came.
 pub const Directory = struct {
     gpa: std.mem.Allocator,
-    /// Written to when a list comes (see `fd`).
-    wake: linux.fd_t,
+    /// Woken when a list comes (see `fd`).
+    wake: Wake,
     /// The list shown, in `arena`.
     stations: []const Station = &.{},
     arena: ?*std.heap.ArenaAllocator = null,
@@ -49,19 +50,17 @@ pub const Directory = struct {
     serial: u32 = 0,
 
     pub fn init(gpa: std.mem.Allocator) !Directory {
-        const rc = linux.eventfd(0, linux.EFD.CLOEXEC | linux.EFD.NONBLOCK);
-        if (linux.errno(rc) != .SUCCESS) return error.NoEventFd;
-        return .{ .gpa = gpa, .wake = @intCast(rc) };
+        return .{ .gpa = gpa, .wake = try .init() };
     }
 
     pub fn deinit(d: *Directory) void {
         d.freeList();
         if (@atomicRmw(?*Request, &d.pending, .Xchg, null, .acq_rel)) |r| r.destroy();
-        sys.close(d.wake);
+        d.wake.deinit();
     }
 
     pub fn fd(d: *const Directory) linux.fd_t {
-        return d.wake;
+        return d.wake.fd();
     }
 
     /// Asks for the stations `q` names (what is listed stays until they come).
@@ -85,8 +84,7 @@ pub const Directory = struct {
 
     /// Takes a list that has come: whether one has.
     pub fn collect(d: *Directory) bool {
-        var v: u64 = 0;
-        _ = linux.read(d.wake, std.mem.asBytes(&v), 8);
+        _ = d.wake.take();
         const r = @atomicRmw(?*Request, &d.pending, .Xchg, null, .acq_rel) orelse return false;
         if (r.serial != d.serial) {
             r.destroy();
@@ -169,8 +167,7 @@ const Request = struct {
         };
         // Only the last request's is kept; one before is dropped.
         if (@atomicRmw(?*Request, &r.dir.pending, .Xchg, r, .acq_rel)) |old| old.destroy();
-        const one: u64 = 1;
-        _ = linux.write(r.dir.wake, std.mem.asBytes(&one), 8);
+        r.dir.wake.signal();
     }
 
     fn fetch(r: *Request) !void {

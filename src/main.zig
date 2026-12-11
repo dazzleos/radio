@@ -374,6 +374,7 @@ fn update(r: *Radio) bool {
 test {
     _ = directory;
     _ = player;
+    _ = @import("wake.zig");
 }
 
 test "the country of a language" {

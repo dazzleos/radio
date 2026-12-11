@@ -9,6 +9,7 @@ const linux = std.os.linux;
 const sys = @import("sys");
 const audio = @import("audio");
 const net = @import("net.zig");
+const Wake = @import("wake.zig").Wake;
 
 const mp3 = audio.mp3;
 const aac = audio.aac;
@@ -48,29 +49,26 @@ pub const Player = struct {
     /// Where to write what is played instead of the sound manager (raw
     /// stereo 16 bit samples): for trying it out on Linux.
     pcm_path: ?[:0]const u8 = null,
-    /// Written to when what `info` says changes (see `fd`).
-    wake: linux.fd_t,
+    /// Woken when what `info` says changes (see `fd`).
+    wake: Wake,
 
     pub fn init(gpa: std.mem.Allocator) !Player {
-        const rc = linux.eventfd(0, linux.EFD.CLOEXEC | linux.EFD.NONBLOCK);
-        if (linux.errno(rc) != .SUCCESS) return error.NoEventFd;
-        return .{ .gpa = gpa, .wake = @intCast(rc) };
+        return .{ .gpa = gpa, .wake = try .init() };
     }
 
     pub fn deinit(p: *Player) void {
         p.stop();
-        sys.close(p.wake);
+        p.wake.deinit();
     }
 
     /// Readable when what is playing has changed: `changed` reads it.
     pub fn fd(p: *const Player) linux.fd_t {
-        return p.wake;
+        return p.wake.fd();
     }
 
     /// Whether what is playing has changed since it was last asked.
     pub fn changed(p: *Player) bool {
-        var v: u64 = 0;
-        return linux.errno(linux.read(p.wake, std.mem.asBytes(&v), 8)) == .SUCCESS;
+        return p.wake.take();
     }
 
     /// Plays the stream at `url` (whose bit rate, if known, is `kbps`),
@@ -87,7 +85,7 @@ pub const Player = struct {
     pub fn stop(p: *Player) void {
         if (p.session) |s| s.stop();
         p.session = null;
-        notify(p.wake);
+        p.wake.signal();
     }
 
     /// What is playing now.
@@ -99,18 +97,13 @@ pub const Player = struct {
     }
 };
 
-fn notify(fd: linux.fd_t) void {
-    const one: u64 = 1;
-    _ = linux.write(fd, std.mem.asBytes(&one), 8);
-}
-
 /// A station being played: its two threads', and the window's, each
 /// holding it until they are done with it.
 const Session = struct {
     gpa: std.mem.Allocator,
     url: []u8,
     pcm_path: ?[:0]const u8,
-    wake: linux.fd_t,
+    wake: Wake,
     refs: std.atomic.Value(u32) = .init(3),
     stopped: std.atomic.Value(bool) = .init(false),
 
@@ -130,7 +123,7 @@ const Session = struct {
 
     const buf_len = 256 * 1024;
 
-    fn begin(gpa: std.mem.Allocator, url: []const u8, kbps: u32, wake: linux.fd_t, pcm_path: ?[:0]const u8) !*Session {
+    fn begin(gpa: std.mem.Allocator, url: []const u8, kbps: u32, wake: Wake, pcm_path: ?[:0]const u8) !*Session {
         const s = try gpa.create(Session);
         errdefer gpa.destroy(s);
         const buf = try gpa.alloc(u8, buf_len);
@@ -172,7 +165,7 @@ const Session = struct {
     fn setStatus(s: *Session, status: Status) void {
         if (s.info.status == status) return;
         s.info.status = status;
-        if (!s.isStopped()) notify(s.wake);
+        if (!s.isStopped()) s.wake.signal();
     }
 
     fn fail(s: *Session, why: []const u8) void {
@@ -278,7 +271,7 @@ const Session = struct {
         const n = utf8Prefix(t, s.info.title_buf.len);
         @memcpy(s.info.title_buf[0..n], t[0..n]);
         s.info.title_len = n;
-        notify(s.wake);
+        s.wake.signal();
     }
 
     // --- The thread that plays ---------------------------------------------
