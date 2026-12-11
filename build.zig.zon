@@ -1,0 +1,21 @@
+.{
+    .name = .radio,
+    .version = "0.0.0",
+    .fingerprint = 0xe0461b0f7f21c35b, // Changing this has security and trust implications.
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        // Dazzle's modules (kete_vc4 and the rest) and tools, which
+        // Radio is built with. To build with a Dazzle checkout beside it
+        // instead: `zig build --fork=../dazzle`.
+        .dazzle = .{
+            .url = "git+https://github.com/dazzleos/dazzle#bdae7ee3e4f425cb522f908e1e84a10fbdd987be",
+            .hash = "dazzle-0.0.0-ze61ICbHPAGzlKpHu87eLmyi4KyniBxW9KtrLo2kGq5z",
+        },
+    },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "LICENSE",
+    },
+}
