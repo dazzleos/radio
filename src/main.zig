@@ -3,8 +3,8 @@
 //!     dazzle-radio
 //!
 //! The most listened to stations are listed (in the system's country, or
-//! everywhere), or those found by name. Choosing one plays it, and what
-//! is on is shown as the station says.
+//! everywhere), those found by name, or those starred as favourites.
+//! Choosing one plays it, and what is on is shown as the station says.
 
 const std = @import("std");
 const sys = @import("sys");
@@ -14,10 +14,12 @@ const locale = @import("locale");
 const platform = @import("platform").platform;
 const directory = @import("directory.zig");
 const player = @import("player.zig");
+const favourites = @import("favourites.zig");
 
 const Directory = directory.Directory;
 const Station = directory.Station;
 const Player = player.Player;
+const Favourites = favourites.Favourites;
 
 const print = sys.print;
 const linux = std.os.linux;
@@ -34,7 +36,7 @@ pub fn main(init: std.process.Init) u8 {
     return 0;
 }
 
-const List = enum { popular, nearby, search };
+const List = enum { popular, nearby, search, favourites };
 
 /// What is listed and played, and what the window asked for.
 const Radio = struct {
@@ -45,6 +47,9 @@ const Radio = struct {
     /// The system's country (from its language's), if it has one.
     country: ?[2]u8,
     list: List,
+    favourites: Favourites,
+    /// Where the favourites are kept (nowhere, if null).
+    favourites_path: ?[:0]const u8,
     /// Whether the network is connected, as the network manager says (on
     /// Linux, taken to be).
     online: sys.network.Connected = .{},
@@ -70,6 +75,7 @@ const Radio = struct {
                 if (text.len == 0) return r.ask(if (r.country != null) .nearby else .popular);
                 r.dir.ask(.{ .search = text });
             },
+            .favourites => {},
         }
         r.changed = true;
     }
@@ -84,6 +90,22 @@ const Radio = struct {
 
     fn askSearch(r: *Radio) void {
         r.ask(.search);
+    }
+
+    fn askFavourites(r: *Radio) void {
+        r.ask(.favourites);
+    }
+
+    /// The stations listed: the favourites, or the directory's.
+    fn shown(r: *const Radio) []const Station {
+        return if (r.list == .favourites) r.favourites.stations.items else r.dir.stations;
+    }
+
+    /// `s` starred as a favourite, or not, and kept.
+    fn toggleFavourite(r: *Radio, s: Station) void {
+        r.favourites.toggle(s);
+        if (r.favourites_path) |p| r.favourites.save(p);
+        r.changed = true;
     }
 
     fn play(r: *Radio, s: Station) void {
@@ -144,7 +166,7 @@ const Radio = struct {
     /// The station `by` after the one playing in the list (the first, if
     /// it is not in it), played.
     fn step(r: *Radio, by: isize) void {
-        const stations = r.dir.stations;
+        const stations = r.shown();
         if (stations.len == 0) return;
         const n: isize = @intCast(stations.len);
         const at: isize = for (stations, 0..) |s, i| {
@@ -176,8 +198,13 @@ const Choice = struct {
     index: usize,
 
     fn press(c: *const Choice) void {
-        const stations = c.radio.dir.stations;
+        const stations = c.radio.shown();
         if (c.index < stations.len) c.radio.play(stations[c.index]);
+    }
+
+    fn star(c: *const Choice) void {
+        const stations = c.radio.shown();
+        if (c.index < stations.len) c.radio.toggleFavourite(stations[c.index]);
     }
 };
 
@@ -204,7 +231,7 @@ const Root = struct {
                 cx.make(kete.IconButton{ .icon = .search, .variant = .filled, .on_press = .of(r, Radio.askSearch) }),
             },
         }) })) catch {};
-        var buttons: [3]kete.PillButton = undefined;
+        var buttons: [4]kete.PillButton = undefined;
         var n: usize = 0;
         if (r.country != null) {
             buttons[n] = .{ .label = "Near you", .selected = r.list == .nearby, .on_press = .of(r, Radio.askNearby) };
@@ -215,12 +242,14 @@ const Root = struct {
             buttons[n] = .{ .label = "Popular", .selected = r.list == .popular, .on_press = .of(r, Radio.askPopular) };
             n += 1;
         }
+        buttons[n] = .{ .label = "Favourites", .selected = r.list == .favourites, .on_press = .of(r, Radio.askFavourites) };
+        n += 1;
         if (r.list == .search) {
             buttons[n] = .{ .label = "Found", .selected = true };
             n += 1;
         }
         // (cx.make copies a `children` slice.)
-        var pills_buf: [3]kete.Widget = undefined;
+        var pills_buf: [4]kete.Widget = undefined;
         const pills = pills_buf[0..n];
         for (pills, buttons[0..n], 0..) |*w, b, i| {
             var marked = b;
@@ -260,9 +289,13 @@ const Root = struct {
 
     fn stationList(cx: *kete.BuildContext, r: *Radio) kete.Widget {
         const t = cx.theme();
-        if (r.dir.stations.len == 0 or r.dir.failure.len > 0) {
-            const message: ?[]const u8 = if (r.dir.failure.len > 0)
-                r.dir.failure
+        const stations = r.shown();
+        const failure = if (r.list == .favourites) "" else r.dir.failure;
+        if (stations.len == 0 or failure.len > 0) {
+            const message: ?[]const u8 = if (failure.len > 0)
+                failure
+            else if (r.list == .favourites)
+                "Star a station to keep it here"
             else if (r.dir.loading)
                 null
             else if (r.list == .search)
@@ -278,7 +311,7 @@ const Root = struct {
         const list = State.of(cx, r);
         return cx.make(kete.ScrollView{ .child = cx.make(kete.Padding{
             .padding = .symmetric(8, 4),
-            .child = cx.make(kete.Grid.list(r.dir.stations.len, kete.ListItem.two_line_height, .of(list, State.row))),
+            .child = cx.make(kete.Grid.list(stations.len, kete.ListItem.two_line_height, .of(list, State.row))),
         }) });
     }
 
@@ -330,13 +363,19 @@ const State = struct {
 
     fn row(s: *const State, cx: *kete.BuildContext, i: usize) kete.Widget {
         const r = s.radio;
-        const station = r.dir.stations[i];
+        const station = r.shown()[i];
         const choice = cx.arena.create(Choice) catch unreachable;
         choice.* = .{ .radio = r, .index = i };
+        const starred = r.favourites.find(station) != null;
         return cx.make(kete.ListItem{
             .headline = station.name,
             .supporting_text = describe(cx.arena, station),
             .leading_icon = .radio,
+            .trailing = cx.make(kete.Tooltip{ .text = if (starred) "Remove from favourites" else "Add to favourites", .child = cx.make(kete.IconButton{
+                .icon = if (starred) .star else .star_border,
+                .selected = starred,
+                .on_press = .of(choice, Choice.star),
+            }) }),
             .selected = r.isCurrent(station),
             .on_press = .of(choice, Choice.press),
         });
@@ -387,8 +426,11 @@ fn run(init: std.process.Init) !void {
         .search = .{ .gpa = gpa },
         .country = countryOf(locale.load().language.code()),
         .list = .popular,
+        .favourites = .init(gpa),
+        .favourites_path = if (platform == .dazzle) favourites.path else null,
     };
     defer {
+        radio.favourites.deinit();
         radio.player.deinit();
         radio.dir.deinit();
         radio.forget();
@@ -398,6 +440,9 @@ fn run(init: std.process.Init) !void {
     // file (raw 16 bit stereo), as there is no sound manager:
     // RADIO_PCM=/tmp/radio.raw.
     if (init.environ_map.get("RADIO_PCM")) |path| radio.player.pcm_path = try gpa.dupeSentinel(u8, path, 0);
+    // And the favourites kept elsewhere: RADIO_FAVOURITES=/tmp/favourites.
+    if (init.environ_map.get("RADIO_FAVOURITES")) |path| radio.favourites_path = try gpa.dupeSentinel(u8, path, 0);
+    if (radio.favourites_path) |p| radio.favourites.load(p);
     radio.ask(if (radio.country != null) .nearby else .popular);
 
     const root: Root = .{ .radio = &radio };
@@ -464,6 +509,7 @@ fn update(r: *Radio) bool {
 test {
     _ = directory;
     _ = player;
+    _ = favourites;
     _ = @import("wake.zig");
 }
 
